@@ -1418,3 +1418,43 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
 }
+
+/*
+**
+**              DXGI shared surfaces (Windows zero-copy)
+**
+*/
+
+struct Surface {
+    uint order;
+    uint pad;
+    Bounds bounds;
+    Bounds content_mask;
+};
+
+struct SurfaceFragmentInput {
+    nointerpolation uint surface_id : TEXCOORD0;
+    float4 position : SV_Position;
+    float2 tile_position : TEXCOORD1;
+};
+
+StructuredBuffer<Surface> surfaces: register(t1);
+
+SurfaceFragmentInput surface_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    uint surface_id = batch_start_index + instance_id;
+    Surface surface = surfaces[surface_id];
+    ClippedVertex vertex = clip_to_mask(unit_vertex, surface.bounds, surface.content_mask);
+
+    SurfaceFragmentInput output;
+    output.position = to_device_position_impl(vertex.position);
+    output.tile_position = vertex.unit_vertex;
+    output.surface_id = surface_id;
+    return output;
+}
+
+float4 surface_fragment(SurfaceFragmentInput input) : SV_Target {
+    // 共享纹理承载的是不透明的地图画面；固定 alpha 为 1，避免纹理 alpha 通道异常时被混合冲淡。
+    float4 color = t_sprite.Sample(s_sprite, input.tile_position);
+    return float4(color.rgb, 1.0);
+}

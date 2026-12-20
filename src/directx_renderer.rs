@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     ops::Range,
     slice,
     sync::{
@@ -9,9 +10,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, DevicePixels, DxgiSharedTexture, GpuSpecs, MonochromeSprite,
+    PaintSurface, PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite,
+    PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size, SubpixelSprite, Underline,
+    WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(feature = "test-support")]
@@ -22,7 +24,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Direct3D11::{D3D11_RLDO_DETAIL, ID3D11Debug};
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HANDLE, HWND},
         Graphics::{
             Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
             Direct3D11::{
@@ -40,7 +42,7 @@ use windows::{
                 D3D11_STENCIL_OP_KEEP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
                 D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState,
                 ID3D11Buffer, ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device,
-                ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11PixelShader,
+                ID3D11Device1, ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11PixelShader,
                 ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
                 ID3D11Texture2D, ID3D11VertexShader, ID3DUserDefinedAnnotation,
             },
@@ -91,6 +93,9 @@ pub struct D3D11Renderer {
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
+
+    /// 按 NT 句柄缓存的 DXGI 共享纹理着色器资源视图。
+    surface_textures: HashMap<u64, ID3D11ShaderResourceView>,
 }
 
 /// Direct3D objects
@@ -128,6 +133,17 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    surface_pipeline: PipelineState<SurfaceInstance>,
+}
+
+/// 与 `shaders.hlsl` 中的 `Surface` 结构体逐字段对应。
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct SurfaceInstance {
+    order: u32,
+    pad: u32,
+    bounds: Bounds<ScaledPixels>,
+    content_mask: Bounds<ScaledPixels>,
 }
 
 struct DirectXGlobalElements {
@@ -235,6 +251,7 @@ impl D3D11Renderer {
             width: 1,
             height: 1,
             skip_draws: false,
+            surface_textures: HashMap::new(),
         })
     }
 
@@ -350,6 +367,8 @@ impl D3D11Renderer {
             }
 
             self.direct_composition.take();
+            // 共享纹理视图属于旧设备，必须在释放设备前清空。
+            self.surface_textures.clear();
             self.devices.take();
         }
 
@@ -904,6 +923,82 @@ impl D3D11Renderer {
         if surfaces.is_empty() {
             return Ok(());
         }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let device = devices.device.clone();
+        let device_context = devices.device_context.clone();
+        let batch_params = self
+            .globals
+            .batch_params_buffer
+            .as_ref()
+            .context("batch params buffer missing")?
+            .clone();
+        let sampler = self.globals.sampler.clone();
+
+        let mut instances = Vec::with_capacity(surfaces.len());
+        let mut textures = Vec::with_capacity(surfaces.len());
+        for surface in surfaces {
+            // 没有共享纹理的表面不绘制，只占位以保持实例下标与表面下标一致。
+            let view = match surface.dxgi_shared_texture {
+                Some(shared) => match self.surface_textures.get(&shared.handle) {
+                    Some(view) => Some(view.clone()),
+                    None => {
+                        let view = match open_shared_texture_srv(&device, shared) {
+                            Ok(view) => view,
+                            Err(error) => {
+                                log::error!("打开 DXGI 共享纹理失败：{error:#}");
+                                return Err(error);
+                            }
+                        };
+                        log::info!(
+                            "D3D11 渲染器已打开 D3D12 共享纹理 handle=0x{:X} format={} 尺寸={}x{}",
+                            shared.handle,
+                            shared.format,
+                            shared.width,
+                            shared.height
+                        );
+                        self.surface_textures.insert(shared.handle, view.clone());
+                        Some(view)
+                    }
+                },
+                None => None,
+            };
+            instances.push(SurfaceInstance {
+                order: 0,
+                pad: 0,
+                bounds: surface.bounds,
+                content_mask: surface.content_mask.bounds,
+            });
+            textures.push(view);
+        }
+
+        // 地图尺寸变化后会重建纹理环，旧句柄不再出现。缓存超过上限时只保留本帧用到的句柄，
+        // 平时保留纹理环里的几个句柄以便跨帧复用，避免每帧重复打开共享纹理。
+        if self.surface_textures.len() > 8 {
+            self.surface_textures.retain(|handle, _| {
+                surfaces
+                    .iter()
+                    .any(|surface| surface.dxgi_shared_texture.is_some_and(|shared| shared.handle == *handle))
+            });
+        }
+
+        self.pipelines
+            .surface_pipeline
+            .update_buffer(&device, &device_context, &instances)?;
+
+        // 每个表面可能有各自的纹理，逐个绑定采样并绘制。
+        for (index, texture) in textures.iter().enumerate() {
+            if texture.is_none() {
+                continue;
+            }
+            self.pipelines.surface_pipeline.draw_range_with_texture(
+                &device_context,
+                slice::from_ref(texture),
+                &batch_params,
+                slice::from_ref(&sampler),
+                index as u32,
+                1,
+            )?;
+        }
         Ok(())
     }
 
@@ -1062,6 +1157,13 @@ impl DirectXRenderPipelines {
             16,
             create_blend_state(device)?,
         )?;
+        let surface_pipeline = PipelineState::new(
+            device,
+            "surface_pipeline",
+            ShaderModule::Surface,
+            8,
+            create_blend_state(device)?,
+        )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
 
         Ok(Self {
@@ -1075,6 +1177,7 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            surface_pipeline,
         })
     }
 }
@@ -1654,6 +1757,25 @@ fn create_fragment_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11P
     }
 }
 
+/// 打开由其他图形设备导出的 DXGI 共享纹理，并创建供像素着色器采样的资源视图。
+///
+/// 共享纹理由生产方持有并保证在渲染期间有效；这里打开的只是本设备的引用。
+fn open_shared_texture_srv(
+    device: &ID3D11Device,
+    shared: DxgiSharedTexture,
+) -> Result<ID3D11ShaderResourceView> {
+    let device1: ID3D11Device1 = device.cast().context("获取 ID3D11Device1 失败")?;
+    let texture: ID3D11Texture2D = unsafe {
+        device1
+            .OpenSharedResource1(HANDLE(shared.handle as *mut core::ffi::c_void))
+            .context("打开 DXGI 共享纹理失败")?
+    };
+    let mut view: Option<ID3D11ShaderResourceView> = None;
+    unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut view)) }
+        .context("创建共享纹理的着色器资源视图失败")?;
+    view.context("共享纹理的着色器资源视图为空")
+}
+
 #[inline]
 fn create_constant_buffer<T>(device: &ID3D11Device) -> Result<Option<ID3D11Buffer>> {
     const { assert!(std::mem::size_of::<T>() != 0 && std::mem::size_of::<T>().is_multiple_of(16)) };
@@ -1780,6 +1902,7 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        Surface,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1824,6 +1947,8 @@ pub(crate) mod shader_resources {
             (ShaderModule::PolychromeSprite, ShaderStage::Fragment) => {
                 compiled_shader!("polychrome_sprite_ps")
             }
+            (ShaderModule::Surface, ShaderStage::Vertex) => compiled_shader!("surface_vs"),
+            (ShaderModule::Surface, ShaderStage::Fragment) => compiled_shader!("surface_ps"),
         };
         // The build script emits empty placeholders when it cannot run fxc.exe.
         anyhow::ensure!(
